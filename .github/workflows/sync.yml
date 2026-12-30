@@ -1,0 +1,59 @@
+name: 花窗动态同步
+on:
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['*.mjs', 'package*.json', '.github/workflows/sync.yml']
+concurrency:
+  group: harei-window-publish
+  cancel-in-progress: false
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the browser driver
+        run: npm install --no-fund --no-audit --ignore-scripts --no-save playwright-core@1.56.1
+      - name: Ensure Chinese fonts
+        run: |
+          if [ -z "$(fc-list :lang=zh)" ]; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install -y fonts-noto-cjk
+          fi
+      - name: Synchronize public posts
+        run: |
+          if test -f sync.mjs; then
+            node sync.mjs
+          else
+            node --input-type=module <<'PROBE'
+          // Read only the public space. Publishing is enabled after source validation.
+          import { chromium } from 'playwright-core';
+          const browser = await chromium.launch({channel:'chrome',headless:true});
+          try {
+            const page = await browser.newPage({timezoneId:'Asia/Shanghai', locale:'zh-CN'});
+            page.on('response', async res => {
+              if (res.url().includes('web-dynamic/v1/feed/space?')) {
+                const json = await res.json().catch(() => ({}));
+                console.log('Public feed', res.status(), Number(json.code), 'items:', json.data?.items?.length);
+              }
+            });
+            const r = await page.goto('https://space.bilibili.com/1048135385/dynamic',{waitUntil:'domcontentloaded',timeout:30000});
+            console.log('Space HTTP',r.status());
+            if (!r.ok()) throw Error('Public space not available');
+            const first=page.locator('.bili-dyn-list__item .bili-dyn-item').first();
+            await first.waitFor({state:'visible', timeout:20000});
+            console.log('Card visible:', await first.locator('.bili-dyn-time').count(), 'Screenshot bytes:',(await first.screenshot({type:'jpeg'})).length);
+          } finally { await browser.close(); }
+          PROBE
+          fi
