@@ -157,7 +157,10 @@ async function publicRows() {
 // No feed-provided HTML is rendered. Attribution and ID are verified again
 // on each new post before any screenshot is accepted.
 async function syndicatedRows(context) {
-  const r=await fetch('https://rsshub.app/bilibili/user/dynamic/'+UID,timeout(16000));
+  // Public feed listed by RSSHub. Request only the public creator's UID.
+  const r=await fetch('https://rsshub.rssforever.com/bilibili/user/dynamic/'+UID,{
+    ...timeout(25000),headers:{Accept:'application/rss+xml, application/xml;q=0.9, text/xml;q=0.8'}
+  });
   console.log('Public RSS HTTP',r.status);
   if(!r.ok||Number(r.headers.get('content-length'))>2500000)return [];
   const xml=await r.text();
@@ -167,22 +170,24 @@ async function syndicatedRows(context) {
     const rows=await blank.evaluate(raw=>{
       const doc=new DOMParser().parseFromString(raw,'application/xml');
       const title=doc.querySelector('channel > title')?.textContent||'';
-      if(!title.includes('花礼')||doc.querySelector('parsererror'))return [];
+      const owner=doc.querySelector('channel > link')?.textContent?.trim();
+      if(!title.includes('花礼')||owner!=='https://space.bilibili.com/1048135385/dynamic'||doc.querySelector('parsererror'))return [];
       return Array.from(doc.querySelectorAll('channel > item')).slice(0,20).map(el=>{
         const value=k=>el.querySelector(k)?.textContent||'';
-        return {link:value('link'),ts:Date.parse(value('pubDate')),text:value('title')};
+        return {link:value('link').trim(),guid:value('guid').trim(),ts:Date.parse(value('pubDate'))};
       });
     },xml);
-    return rows.map(row=>({id:permalink(row.link),ts:row.ts,text:clean(row.text),pinned:false,images:[]}))
+    return rows.map(row=>({id:permalink(row.link)||permalink(row.guid),ts:row.ts,text:'',pinned:false,images:[]}))
       .filter(p=>ID.test(p.id)&&validTime(p.ts));
   } finally {await blank.close()}
 }
 async function collect(page, known) {
-  let rows=await publicRows().catch(()=>[]);
+  let rows=await publicRows().catch(()=>{console.warn('Public feed request unavailable.');return []});
   const syndicated=!rows.length;
-  if(syndicated)rows=await syndicatedRows(page.context()).catch(()=>[]);
+  if(syndicated)rows=await syndicatedRows(page.context()).catch(()=>{console.warn('No readable syndicated feed.');return []});
   const posts=[...new Map(rows.map(p=>[p.id,p])).values()].sort((a,b)=>b.ts-a.ts);
   if(!posts.length)throw Error('No available public metadata. Retaining last good snapshot.');
+  console.log('Verified public feed entries:',posts.length,syndicated?'RSS':'Bilibili');
   let count=0;
   for(const post of posts) {
     if(known.has(post.id)||post.ts<Date.parse('2026-12-31T06:55:00+08:00')||count>=LIMIT)continue;
@@ -341,7 +346,7 @@ async function posterMedia(image) {
 
 function makeData(previous,source) {
   const oldIDs=new Set(previous.known);
-  const posts=source.posts.filter(p=>p.shot&&(!oldIDs.has(p.id)||(!previous.checked&&p.id===previous.latest.id)))
+  const posts=source.posts.filter(p=>p.shot&&!oldIDs.has(p.id))
     .slice(0,8).map(({id,ts,text,video,duration})=>({id,ts,text,video,duration}));
   if(!oldIDs.has(source.latest)&&!posts.some(p=>p.id===source.latest)) throw Error('Incomplete newest post');
   if(source.latest!==previous.latest.id && source.posts[0].ts<previous.latest.ts)throw Error('Public feed is older than site');
@@ -377,8 +382,9 @@ async function synchronize() {
   console.log('Site reachable. Known posts:',previous.known.length);
   let packet;
   try {
-    const known=previous.known.filter(id=>previous.checked || id!==previous.latest.id);
-    const source=await capture(known);
+    // All initial entries already have complete screenshots. Unchanged
+    // IDs require no second request, including on the first scheduled run.
+    const source=await capture(previous.known);
     console.log('Public posts verified:',source.posts.length,'Latest:',source.latest);
     packet=await prepare(previous,source);
   } catch (error) {
