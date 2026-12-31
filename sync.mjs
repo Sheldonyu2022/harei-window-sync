@@ -36,28 +36,6 @@ function fromFeed(row) {
     pinned: m.module_tag?.text === '置顶', images: pictures.slice(0, 9).map(imageData).filter(Boolean) };
 }
 
-function watchFeed(page) {
-  const responses = [];
-  page.on('response', r => {
-    const url = new URL(r.url());
-    if (url.hostname !== 'api.bilibili.com' || !url.pathname.endsWith('/web-dynamic/v1/feed/space') ||
-        url.searchParams.get('host_mid') !== UID) return;
-    responses.push(r.json().then(body => ({status:r.status(), body}), () => ({status:r.status()})));
-  });
-  return async () => {
-    const result = new Map();
-    for (const {status, body} of await Promise.all(responses)) {
-      if (status !== 200 || body?.code !== 0 || !Array.isArray(body?.data?.items))
-        throw Error('Public feed unavailable: HTTP ' + status + ', code ' + Number(body?.code));
-      for (const item of body.data.items) {
-        const post = fromFeed(item);
-        if (post) result.set(post.id, post);
-      }
-    }
-    return result;
-  };
-}
-
 async function checkAccess(page) {
   const denied = await page.evaluate(() => {
     if (/访问受限|安全验证|验证码|风控|登录页面|出错啦|访问被拒绝|^412/.test(document.title)) return true;
@@ -142,22 +120,6 @@ async function captureCard(card) {
   return {shot, cover};
 }
 
-function uniqueCard(post, cards) {
-  const matches = cards.filter(({data}) => {
-    const id = data.id || permalink(data.href);
-    if (id) return id === post.id;
-    if (post.video && data.video) return post.video === data.video;
-    if (post.images.length && data.pics.some(im => {
-      const src = imageData(im)?.url;
-      return src && post.images.some(image => image.url === src);
-    })) return true;
-    const a = compact(post.text), b = compact(data.text);
-    return a.length > 3 && b.length > 3 && (a === b ||
-      (Math.min(a.length, b.length) >= 12 && (a.startsWith(b) || b.startsWith(a))));
-  });
-  return matches.length === 1 ? matches[0].card : null;
-}
-
 // A detail page supplies the full publication date when the space only shows
 // “x minutes ago”. The normal Bilibili timestamp link opens a separate tab.
 async function detail(context, id, entry, use) {
@@ -182,55 +144,61 @@ async function detail(context, id, entry, use) {
   } finally { await tab?.close(); }
 }
 
-async function collect(page, known) {
-  const getRows = watchFeed(page);
-  await navigate(page, SPACE);
-  if (new URL(page.url()).origin !== 'https://space.bilibili.com' ||
-     !new URL(page.url()).pathname.startsWith('/' + UID + '/')) throw Error('Unexpected public space URL');
-  const feed = await getRows();
-  const raw = await page.locator('.bili-dyn-list__item > .bili-dyn-item').all();
-  const cards = [];
-  for (const card of raw.slice(0, 20)) {
-    const data = await card.evaluate(inspectCard);
-    if (isHarei(data)) cards.push({data, card});
-  }
-  if (!cards.length) throw Error('No public cards from the expected owner');
-  const posts = [];
-  let added = 0;
-  if (feed.size) {
-    for (const post of [...feed.values()].sort((a,b) => b.ts - a.ts)) {
-      if (!known.has(post.id) && post.ts >= Date.parse('2026-12-31T06:55:00+08:00')) {
-        if (added >= LIMIT) continue;
-        const card = uniqueCard(post, cards);
-        const jpeg = card ? await captureCard(card) :
-          await detail(page.context(), post.id, null, (_, __, card) => captureCard(card));
-        Object.assign(post, jpeg);
-        added++;
-      }
-      posts.push(post);
-    }
-  } else {
-    for (const entry of cards) {
-      const p = await detail(page.context(), permalink(entry.data.href), entry, async (id, meta, card) => {
-        const post = fromDOM(meta, id);
-        if (!post) throw Error('Could not verify publication date');
-        post.pinned = entry.data.pinned;
-        if (!known.has(id) && post.ts >= Date.parse('2026-12-31T06:55:00+08:00')) {
-          Object.assign(post, await captureCard(card));
-          post.images = post.video ? [] : (await card.evaluate(inspectCard)).pics.map(imageData).filter(Boolean);
-          added++;
-        }
-        return post;
+// Public metadata only. No cookies, private session, signed requests or login.
+async function publicRows() {
+  const r=await fetch('https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid='+UID,{...timeout(20000),headers:{Accept:'application/json'}});
+  const body=r.ok?await r.json().catch(()=>null):null;
+  console.log('Public feed API HTTP',r.status,'code',Number(body?.code));
+  if(!r.ok||body?.code!==0||!Array.isArray(body?.data?.items)) return [];
+  return body.data.items.map(fromFeed).filter(Boolean);
+}
+
+// Optional read-only, syndicated publication dates and original permalinks.
+// No feed-provided HTML is rendered. Attribution and ID are verified again
+// on each new post before any screenshot is accepted.
+async function syndicatedRows(context) {
+  const r=await fetch('https://rsshub.app/bilibili/user/dynamic/'+UID,timeout(16000));
+  console.log('Public RSS HTTP',r.status);
+  if(!r.ok||Number(r.headers.get('content-length'))>2500000)return [];
+  const xml=await r.text();
+  if(xml.length>2500000||!/<rss\b/i.test(xml)||/<!DOCTYPE/i.test(xml))return [];
+  const blank=await context.newPage();
+  try {
+    const rows=await blank.evaluate(raw=>{
+      const doc=new DOMParser().parseFromString(raw,'application/xml');
+      const title=doc.querySelector('channel > title')?.textContent||'';
+      if(!title.includes('花礼')||doc.querySelector('parsererror'))return [];
+      return Array.from(doc.querySelectorAll('channel > item')).slice(0,20).map(el=>{
+        const value=k=>el.querySelector(k)?.textContent||'';
+        return {link:value('link'),ts:Date.parse(value('pubDate')),text:value('title')};
       });
-      posts.push(p);
-      if (added >= LIMIT || (!p.pinned && known.has(p.id))) break;
-    }
+    },xml);
+    return rows.map(row=>({id:permalink(row.link),ts:row.ts,text:clean(row.text),pinned:false,images:[]}))
+      .filter(p=>ID.test(p.id)&&validTime(p.ts));
+  } finally {await blank.close()}
+}
+async function collect(page, known) {
+  let rows=await publicRows().catch(()=>[]);
+  const syndicated=!rows.length;
+  if(syndicated)rows=await syndicatedRows(page.context()).catch(()=>[]);
+  const posts=[...new Map(rows.map(p=>[p.id,p])).values()].sort((a,b)=>b.ts-a.ts);
+  if(!posts.length)throw Error('No available public metadata. Retaining last good snapshot.');
+  let count=0;
+  for(const post of posts) {
+    if(known.has(post.id)||post.ts<Date.parse('2026-12-31T06:55:00+08:00')||count>=LIMIT)continue;
+    const data=await detail(page.context(),post.id,null,async(id,meta,card)=>{
+      const picture=await captureCard(card);
+      if(syndicated){
+        const full=fromDOM(await card.evaluate(inspectCard),id);
+        if(!full || Math.abs(post.ts-full.ts)>90000)throw Error('Could not verify date of public post');
+        Object.assign(post,full);
+      }
+      return picture;
+    });
+    Object.assign(post,data);
+    count++;
   }
-  await checkAccess(page);
-  await getRows();
-  if (!posts.some(p => !p.pinned)) throw Error('No public timeline posts');
-  posts.sort((a,b) => b.ts - a.ts);
-  return {latest:posts[0].id, posts};
+  return {latest:posts[0].id,posts};
 }
 
 // Run in a fresh, logged-out Chrome profile. Do not pass workflow credentials,
