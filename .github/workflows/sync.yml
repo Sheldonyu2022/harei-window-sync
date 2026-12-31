@@ -14,7 +14,10 @@ permissions:
   id-token: write
 jobs:
   sync:
+    if: github.repository_id == '1518782361' && github.ref == 'refs/heads/main' && !github.event.repository.private
     runs-on: ubuntu-latest
+    outputs:
+      poster: ${{ steps.week.outputs.poster }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -32,28 +35,37 @@ jobs:
             sudo apt-get -qq install -y fonts-noto-cjk
           fi
       - name: Synchronize public posts
+        run: node sync.mjs
+      - name: Check for a newly published weekly schedule
+        id: week
+        shell: bash
         run: |
-          if test -f sync.mjs; then
-            node sync.mjs
-          else
-            node --input-type=module <<'PROBE'
-          // Read only the public space. Publishing is enabled after source validation.
-          import { chromium } from 'playwright-core';
-          const browser = await chromium.launch({channel:'chrome',headless:true});
-          try {
-            const page = await browser.newPage({timezoneId:'Asia/Shanghai', locale:'zh-CN'});
-            page.on('response', async res => {
-              if (res.url().includes('web-dynamic/v1/feed/space?')) {
-                const json = await res.json().catch(() => ({}));
-                console.log('Public feed', res.status(), Number(json.code), 'items:', json.data?.items?.length);
-              }
-            });
-            const r = await page.goto('https://space.bilibili.com/1048135385/dynamic',{waitUntil:'domcontentloaded',timeout:30000});
-            console.log('Space HTTP',r.status());
-            if (!r.ok()) throw Error('Public space not available');
-            const first=page.locator('.bili-dyn-list__item .bili-dyn-item').first();
-            await first.waitFor({state:'visible', timeout:20000});
-            console.log('Card visible:', await first.locator('.bili-dyn-time').count(), 'Screenshot bytes:',(await first.screenshot({type:'jpeg'})).length);
-          } finally { await browser.close(); }
-          PROBE
-          fi
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const state = await fetch('https://harei-window.satinyfancy64.chatgpt.site/api/harei/status', {signal:AbortSignal.timeout(15000)}).then(r => r.json());
+          const id = state.poster?.id;
+          if (state.result !== 'ok' || state.run !== process.env.GITHUB_RUN_ID || !/^[0-9]{15,22}$/.test(id))
+            throw Error('No validated run receipt');
+          if (!fs.existsSync('weeks/' + id + '.md'))
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'poster=' + id + '\n');
+          JS
+
+  # Archive each public schedule permalink only once. The browser job
+  # cannot write to Git. This job has no browser and receives just the post ID.
+  index:
+    needs: sync
+    if: needs.sync.outputs.poster != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Index the public weekly schedule
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST: ${{ needs.sync.outputs.poster }}
+        run: |
+          [[ "$POST" =~ ^[0-9]{15,22}$ ]] || exit 1
+          entry=$(printf '[花礼直播周表原动态](https://t.bilibili.com/%s)\n' "$POST" | base64 -w0)
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/weeks/$POST.md" \
+            -f message="Index weekly schedule $POST" -f content="$entry" -f branch=main --silent
